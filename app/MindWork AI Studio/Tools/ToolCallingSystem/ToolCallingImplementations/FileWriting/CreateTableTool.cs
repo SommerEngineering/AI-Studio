@@ -41,6 +41,11 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
     /// </summary>
     private const string WITHOUT_SHEET = "to name the sheet after the file";
 
+    /// <summary>
+    /// How long counting what a replaced Excel file holds may keep the user waiting for the confirmation.
+    /// </summary>
+    private static readonly TimeSpan COUNTING_TIMEOUT = TimeSpan.FromSeconds(10);
+
     private static string TB(string fallbackEN) => I18N.I.T(fallbackEN, typeof(CreateTableTool).Namespace, nameof(CreateTableTool));
 
     private static string TA(string fallbackEN) => I18N.I.TA(fallbackEN, typeof(CreateTableTool).Namespace, nameof(CreateTableTool));
@@ -63,10 +68,10 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
         SettingsOwnerId = FilesToolSettingsFields.OWNER_ID,
         SettingsSchema = FileWritingSettingsFields.AddTo(ToolSettingsSchemaBuilder.Create()).Build(),
 
-        // Those of a chat which offers no other tool for writing files, but the Mathematics tools, as when the user
-        // selects this tool alone. A request gets the ones which fit the tools it offers, see
-        // ResolveSystemPromptInstructionsAsync, while the token count below the message field reads these:
-        SystemPromptInstructions = BuildSystemPromptInstructions(bringsSharedRules: true, offersMathematics: true),
+        // Those of a chat which offers no other tool for files, but the Mathematics tools, as when the user selects this
+        // tool alone. A request gets the ones which fit the tools it offers, see ResolveSystemPromptInstructionsAsync,
+        // while the token count below the message field reads these:
+        SystemPromptInstructions = BuildSystemPromptInstructions(bringsSharedRules: true, offersMathematics: true, offersReadFile: false),
         Function = new()
         {
             Name = ToolSelectionRules.CREATE_TABLE_TOOL_ID,
@@ -74,7 +79,7 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
             Parameters = TableArguments.AddTo(ToolParameterSchemaBuilder.Create()
                     .RequiredString(FileWritingToolCalls.PATH_ARGUMENT, "The path of the file: the label of a folder listed in the description of this tool, followed by the path inside that folder, with / between the names and with the extension .xlsx, .csv, or .tsv, e.g., Reports/2026/Sales.xlsx for the folder Reports."))
                 .OptionalString(SHEET_ARGUMENT, $"Optional: the name of the sheet, only for an Excel file. It has at most {WorkbookSheetName.MAX_CHARACTERS} characters. Without it, the sheet is named after the file.")
-                .OptionalEnum(FileWritingToolCalls.IF_EXISTS_ARGUMENT, $"Optional: what to do when the file exists. {FileWritingToolCalls.REFUSE}, the default, leaves it as it is and reports an error; {FileWritingToolCalls.OVERWRITE} replaces it as a whole, which cannot be undone; {FileWritingToolCalls.APPEND} adds the rows to the end of a CSV or TSV file, for which its columns have to be the same in the same order.", FileWritingToolCalls.GROWING_FILE_VALUES)
+                .OptionalEnum(FileWritingToolCalls.IF_EXISTS_ARGUMENT, $"Optional: what to do when the file exists. {FileWritingToolCalls.REFUSE}, the default, leaves it as it is and reports an error; {FileWritingToolCalls.OVERWRITE} replaces it as a whole, which cannot be undone, and works only after you read the file as it is now; {FileWritingToolCalls.APPEND} adds the rows to the end of a CSV or TSV file, for which its columns have to be the same in the same order.", FileWritingToolCalls.GROWING_FILE_VALUES)
                 .Build(),
         },
     };
@@ -90,15 +95,27 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
 
     /// <inheritdoc />
     public ValueTask<string> ResolveSystemPromptInstructionsAsync(ToolDefinition definition, ToolResolutionContext context, CancellationToken token = default) =>
-        ValueTask.FromResult(BuildSystemPromptInstructions(!FileWritingInstructions.ComeWithTheCollection(context), context.MayOffer(ToolSelectionRules.CALCULATE_TOOL_ID) && context.MayOffer(ToolSelectionRules.COMPUTE_SYMBOLICALLY_TOOL_ID)));
+        ValueTask.FromResult(BuildSystemPromptInstructions(!FileWritingInstructions.ComeWithTheCollection(context), context.MayOffer(ToolSelectionRules.CALCULATE_TOOL_ID) && context.MayOffer(ToolSelectionRules.COMPUTE_SYMBOLICALLY_TOOL_ID), context.MayOffer(ToolSelectionRules.READ_FILE_TOOL_ID)));
 
     /// <summary>
     /// Words the rules the model follows when it creates a table.
     /// </summary>
+    /// <remarks>
+    /// An Excel file is always written anew, so a model which adds a column to one would turn all of its formulas into
+    /// fixed numbers, had it seen only their results. Read File shows it the formulas. Those which this tool refuses would
+    /// get lost all the same, so the user decides about a new file first.
+    /// </remarks>
     /// <param name="bringsSharedRules">Whether the rules for all tools which write files belong here, see FileWritingInstructions.</param>
     /// <param name="offersMathematics">Whether the request offers the Mathematics tools, which the user or the organization may have switched off.</param>
-    internal static string BuildSystemPromptInstructions(bool bringsSharedRules, bool offersMathematics)
+    /// <param name="offersReadFile">Whether the request offers Read File, which shows the formulas of an Excel file.</param>
+    internal static string BuildSystemPromptInstructions(bool bringsSharedRules, bool offersMathematics, bool offersReadFile)
     {
+        var replacedWorkbooks = offersReadFile
+            ? """
+              - Changing an Excel file, such as adding a column, means replacing it as a whole, and its other sheets, charts, and formatting get lost. Before that, read all of it with `read_file`, also one you wrote yourself, since the user may have changed its values and formulas. Keep the values as they are in the file now, and pass each of its `formulas` as a formula again, never its result. Adapt the cells in a formula to where they stand in the new table, and pass the value behind a name, such as an interest rate, in the `inputs` under the same name.
+              - Do not replace an Excel file when one of its formulas cannot be carried over, since it reads another sheet or uses a function which is not in the list above, or when `read_file` could not show all of them. Tell the user which formulas are concerned, and offer to save the table as a new file next to it.
+              """
+            : "- Changing an Excel file, such as adding a column, means replacing it as a whole, and no tool of this chat shows what such a file holds now. So replace only one which you wrote in this very answer. In any other case, save the table as a new file next to the existing one, and tell the user that the new file lacks what stands only in the existing one, e.g., changes by the user, formulas, other sheets, charts, and formatting.";
         var sharedRules = bringsSharedRules ? $"{FileWritingInstructions.SHARED_RULES}\n\n" : string.Empty;
         var otherNumbers = offersMathematics
             ? "Take every other number you work out, also one for the `inputs` or for your answer, from `calculate`, and let `compute_symbolically` solve an equation or rearrange a formula before you write it into the cells."
@@ -117,6 +134,7 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
                 - A CSV or TSV file holds the results of the formulas instead of the formulas themselves, rounded to the decimals of their `format`, and none of the `inputs`. To save the same table in another format, pass the same `columns`, `rows`, and `inputs` with another extension in `path`. Rows which are added to a file hold no formulas and use no `inputs`.
                 - The tool computes the formulas and returns their results. When you mention a number of the table in your answer, take it from there.
                 - Rows can be added only to CSV and TSV files. Pass a long table in parts there: create the file with the first rows, then add the others with `if_exists` set to `append` and with the same `columns`. An Excel file holds one table and is always written as a whole.
+                {replacedWorkbooks}
                 """;
     }
 
@@ -158,7 +176,7 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
     public async ValueTask<ToolApprovalRequirement> GetCallApprovalRequirementAsync(JsonElement arguments, ToolCallDescriptionContext context, CancellationToken token = default)
     {
         var request = ReadRequest(arguments);
-        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context.ChatThread, defaultWriteFolder);
+        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context, defaultWriteFolder);
         return access.Plan(ResolveTarget(request, access), request.Mode, bytes: null).Requirement;
     }
 
@@ -169,7 +187,7 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
     public async ValueTask<ToolCallDescription?> DescribeCallAsync(JsonElement arguments, ToolCallDescriptionContext context, CancellationToken token = default)
     {
         var request = ReadRequest(arguments);
-        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context.ChatThread, defaultWriteFolder);
+        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context, defaultWriteFolder);
         return await this.DescribeRequestAsync(request, access, I18N.I.Culture.Name, context.PromptInjectionScope, token);
     }
 
@@ -177,14 +195,14 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
     public async ValueTask<ToolCallAdjustment?> GetCallAdjustmentAsync(JsonElement arguments, ToolCallDescriptionContext context, CancellationToken token = default)
     {
         var request = ReadRequest(arguments);
-        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context.ChatThread, defaultWriteFolder);
+        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context, defaultWriteFolder);
         return FileWritingToolCalls.OfferOtherFolder(arguments.GetRawText(), request.Path, request.Mode, access);
     }
 
     public async Task<ToolExecutionResult> ExecuteAsync(JsonElement arguments, ToolExecutionContext context, CancellationToken token = default)
     {
         var request = ReadRequest(arguments);
-        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context.ChatThread, defaultWriteFolder);
+        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context, defaultWriteFolder);
         var target = ResolveTarget(request, access);
         var table = await this.ComputeAsync(request, target, access, I18N.I.Culture.Name, token);
         if (TableFileFormat.OfPath(request.Path) is TableFileFormat.XLSX)
@@ -307,7 +325,10 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
 
         // How large an Excel file becomes shows only once it is complete:
         if (TableFileFormat.OfPath(request.Path) is TableFileFormat.XLSX)
-            return new([..FileWritingToolCalls.DescribeWithoutSize(access.Plan(target, request.Mode, bytes: null)), ..DescribeTable(request.Table, isAppended: false, isWorkbook: true)]);
+        {
+            var workbookPlan = access.Plan(target, request.Mode, bytes: null);
+            return new([..FileWritingToolCalls.DescribeWithoutSize(workbookPlan), ..await this.DescribeReplacedWorkbookAsync(workbookPlan, token), ..DescribeTable(request.Table, isAppended: false, isWorkbook: true)]);
+        }
 
         var plan = await PlanAsync(request, table, target, access, ietfTag, logger, token);
         if (plan.OtherColumns is { } otherColumns)
@@ -317,6 +338,43 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
 
         var filePlan = access.Plan(target, request.Mode, plan.Bytes);
         return new([..FileWritingToolCalls.Describe(filePlan, plan.Bytes), ..DescribeTable(request.Table, isAppended: plan.FollowedBytes > 0, isWorkbook: false)]);
+    }
+
+    /// <summary>
+    /// Says what gets lost with an Excel file which the AI replaces, unless the AI wrote the whole file in this chat.
+    /// </summary>
+    /// <remarks>
+    /// Whoever asks for another column in an Excel file expects the file to stay as it is otherwise. This tool writes a file
+    /// anew, though, with one table and nothing else, so the user learns how much is at stake. The model learns nothing of it.
+    /// </remarks>
+    /// <param name="plan">What the call will do.</param>
+    /// <param name="token">The cancellation token of the call.</param>
+    private async Task<IReadOnlyList<ToolCallSentence>> DescribeReplacedWorkbookAsync(FileWritePlan plan, CancellationToken token)
+    {
+        if (plan.Action is not FileWriteAction.OVERWRITE || plan.WasByAIAlone)
+            return [];
+
+        List<ToolCallSentence> sentences =
+        [
+            new(TB("Afterwards, the file will hold only the new table.")),
+            new(TB("Everything else in the file gets lost, such as other sheets, charts, and formatting.")),
+        ];
+
+        //
+        // The runtime looks through the whole file. The user would rather read the question than wait for the numbers of a
+        // huge file, and a file which nobody can read has none:
+        //
+        using var timeoutTokenSource = new CancellationTokenSource(COUNTING_TIMEOUT);
+        using var cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(timeoutTokenSource.Token, token);
+        var content = await rustService.CountWorkbookContentAsync(plan.Target.PhysicalPath, cancellationTokenSource.Token);
+        token.ThrowIfCancellationRequested();
+
+        if (content is { FormulaCount: { } formulaCount })
+            sentences.Add(new(TB("The number of sheets in the file is {0} now, and the number of its formulas is {1}."), [ToolCallValue.Of(content.SheetCount), ToolCallValue.Of(formulaCount)]));
+        else if (content is not null)
+            sentences.Add(new(TB("The number of sheets in the file is {0} now."), [ToolCallValue.Of(content.SheetCount)]));
+
+        return sentences;
     }
 
     private async Task<ToolExecutionResult> CreateWorkbookAsync(CreateTableRequest request, ComputedTable table, FileWriteTarget target, FileWritingAccess access, ToolExecutionContext context, CancellationToken token)
@@ -351,6 +409,7 @@ public sealed class CreateTableTool(SettingsManager settingsManager, ToolSetting
         {
             JsonContent = result,
             WrittenFiles = [outcome.File],
+            KnownFileContents = outcome.KnownContents,
             ComputedFormulas = request.Table.CountFormulas(),
         };
     }

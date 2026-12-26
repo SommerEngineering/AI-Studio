@@ -119,7 +119,7 @@ public sealed class CreateDocumentTool(SettingsManager settingsManager, ToolSett
                 .OptionalObjectArray(ROWS_ARGUMENT, "Optional, only for a prepared template: the rows of its tables which repeat for each entry, in their order, e.g., one for each agenda item.", NamedArgumentValue.GroupSchema("The placeholders of the row, all of the same kind of entry, e.g., agendaItem.title and agendaItem.content.", valueSchema));
         }
 
-        parameters.OptionalEnum(FileWritingToolCalls.IF_EXISTS_ARGUMENT, $"Optional: what to do when the file exists. {FileWritingToolCalls.REFUSE}, the default, leaves it as it is and reports an error; {FileWritingToolCalls.OVERWRITE} replaces it as a whole, which cannot be undone.", FileWritingToolCalls.WHOLE_FILE_VALUES);
+        parameters.OptionalEnum(FileWritingToolCalls.IF_EXISTS_ARGUMENT, $"Optional: what to do when the file exists. {FileWritingToolCalls.REFUSE}, the default, leaves it as it is and reports an error; {FileWritingToolCalls.OVERWRITE} replaces it as a whole, which cannot be undone, and works only after you read the document as it is now.", FileWritingToolCalls.WHOLE_FILE_VALUES);
         return new()
         {
             Name = ToolSelectionRules.CREATE_DOCUMENT_TOOL_ID,
@@ -193,7 +193,7 @@ public sealed class CreateDocumentTool(SettingsManager settingsManager, ToolSett
     /// <inheritdoc />
     public async ValueTask<ToolApprovalRequirement> GetCallApprovalRequirementAsync(JsonElement arguments, ToolCallDescriptionContext context, CancellationToken token = default)
     {
-        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context.ChatThread, defaultWriteFolder);
+        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context, defaultWriteFolder);
         var request = ReadRequest(arguments);
         return Plan(request, this.FindTemplate(request), access).Requirement;
     }
@@ -206,7 +206,7 @@ public sealed class CreateDocumentTool(SettingsManager settingsManager, ToolSett
     {
         var request = ReadRequest(arguments);
         var template = this.FindTemplate(request);
-        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context.ChatThread, defaultWriteFolder);
+        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context, defaultWriteFolder);
         var sentences = FileWritingToolCalls.DescribeWithoutSize(Plan(request, template, access));
         if (template is null)
             return new(sentences);
@@ -222,14 +222,14 @@ public sealed class CreateDocumentTool(SettingsManager settingsManager, ToolSett
     public async ValueTask<ToolCallAdjustment?> GetCallAdjustmentAsync(JsonElement arguments, ToolCallDescriptionContext context, CancellationToken token = default)
     {
         var request = ReadRequest(arguments);
-        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context.ChatThread, defaultWriteFolder);
+        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context, defaultWriteFolder);
         return FileWritingToolCalls.OfferOtherFolder(arguments.GetRawText(), request.Path, request.Mode, access);
     }
 
     public async Task<ToolExecutionResult> ExecuteAsync(JsonElement arguments, ToolExecutionContext context, CancellationToken token = default)
     {
         var request = ReadRequest(arguments);
-        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context.ChatThread, defaultWriteFolder);
+        var access = await FileWritingToolCalls.LoadAccessAsync(toolSettingsService, context, defaultWriteFolder);
 
         // Whether the file may be written at all shows before the document comes about, which takes a while:
         var template = this.FindTemplate(request);
@@ -256,6 +256,7 @@ public sealed class CreateDocumentTool(SettingsManager settingsManager, ToolSett
         {
             JsonContent = result,
             WrittenFiles = [outcome.File],
+            KnownFileContents = outcome.KnownContents,
 
             // The issues quote the text of the document, and the model which wrote it must not vouch for an address in it:
             WebAddressesCountAsGiven = false,

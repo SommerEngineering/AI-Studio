@@ -6,6 +6,7 @@ using AIStudio.Chat;
 using AIStudio.Tests.Tools.FileSearch;
 using AIStudio.Tests.Tools.ToolCalling;
 using AIStudio.Tools;
+using AIStudio.Tools.FileReading;
 using AIStudio.Tools.FileWriting;
 using AIStudio.Tools.Rust;
 using AIStudio.Tools.ToolCallingSystem;
@@ -33,6 +34,7 @@ public sealed class WriteFileToolTests
     private string home = string.Empty;
     private string projects = string.Empty;
     private ChatThread chat = null!;
+    private KnownFileContents known = null!;
 
     [SetUp]
     public void CreateTestRoot()
@@ -42,6 +44,7 @@ public sealed class WriteFileToolTests
         Directory.CreateDirectory(Path.Combine(this.home, "Documents"));
         this.projects = Directory.CreateDirectory(Path.Combine(this.testRoot, "Projekte")).FullName;
         this.chat = new ChatThread { Folders = [ChatFolders.ReadAndWrite(this.projects)] };
+        this.known = new KnownFileContents();
     }
 
     [TearDown]
@@ -62,7 +65,7 @@ public sealed class WriteFileToolTests
         var path = Path.Combine(this.projects, "Berichte", "2026", NAME);
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(plan, Is.EqualTo(new FileWritePlan(plan.Target, FileWriteAction.CREATE, 0, true, ToolApprovalRequirement.ALWAYS)));
+            Assert.That(plan, Is.EqualTo(new FileWritePlan(plan.Target, FileWriteAction.CREATE, 0, true, true, ToolApprovalRequirement.ALWAYS)));
             Assert.That(await File.ReadAllBytesAsync(path), Is.EqualTo(Encoding.UTF8.GetBytes(TEXT)), "UTF-8 without a byte order mark, with every space and line break of the model.");
             Assert.That(Directory.GetFileSystemEntries(Path.GetDirectoryName(path)!), Has.Length.EqualTo(1), "No temporary file stays behind.");
             Assert.That(outcome.File.Path, Is.EqualTo(path));
@@ -80,6 +83,24 @@ public sealed class WriteFileToolTests
         var result = FileWritingToolCalls.DescribeResult(outcome);
 
         Assert.That(JsonNode.DeepEquals(result, new JsonObject { ["path"] = $"Projekte/{NAME}", ["action"] = "created", ["bytes"] = Encoding.UTF8.GetByteCount(TEXT) }), Is.True, result.ToJsonString());
+    }
+
+    [Test]
+    public async Task TheAIKnowsWhatItWroteAndNothingItOnlyAddedTo()
+    {
+        this.CreateFile("Vom Nutzer.md", "Vom Nutzer.");
+
+        this.known.AddFinishedCall((await this.WriteAsync(Request("Projekte/Neu.md", "Eins."), ToolApprovalRequirement.ALWAYS)).KnownContents);
+        var created = this.KnowledgeOf("Neu.md");
+        this.known.AddFinishedCall((await this.WriteAsync(Request("Projekte/Neu.md", "Zwei.", FileWriteMode.APPEND), ToolApprovalRequirement.EVERY_CALL)).KnownContents);
+        this.known.AddFinishedCall((await this.WriteAsync(Request("Projekte/Vom Nutzer.md", "Zwei.", FileWriteMode.APPEND), ToolApprovalRequirement.EVERY_CALL)).KnownContents);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(created, Is.EqualTo(FileContentKnowledge.WHOLE));
+            Assert.That(this.KnowledgeOf("Neu.md"), Is.EqualTo(FileContentKnowledge.WHOLE), "The first text and the second one are from the AI.");
+            Assert.That(this.KnowledgeOf("Vom Nutzer.md"), Is.EqualTo(FileContentKnowledge.NONE), "The AI never saw what stood in the file before.");
+        }
     }
 
     [Test]
@@ -109,6 +130,7 @@ public sealed class WriteFileToolTests
     public async Task OverwritingHasToBeConfirmedByItself()
     {
         this.CreateFile("Bericht.md", "Der alte Text.");
+        this.ReadByAI("Bericht.md");
         var request = Request("Projekte/Bericht.md", TEXT, FileWriteMode.OVERWRITE);
         var plan = WriteFileTool.Plan(request, this.Access());
 
@@ -126,6 +148,81 @@ public sealed class WriteFileToolTests
         }
     }
 
+    /// <remarks>
+    /// The AI writes a file anew from what it remembers, so whatever the user changed in it meanwhile would be lost.
+    /// </remarks>
+    [Test]
+    public async Task OnlyAFileTheAIReadAsItIsNowIsOverwritten()
+    {
+        this.CreateFile("Bericht.md", "Vom Nutzer.");
+        var request = Request("Projekte/Bericht.md", TEXT, FileWriteMode.OVERWRITE);
+
+        var unread = await this.AssertRefusedAsync(request, ToolApprovalRequirement.EVERY_CALL, FileWritingErrorCodes.NOT_READ);
+        Assert.That(() => this.Describe(request), Throws.TypeOf<ToolExecutionBlockedException>().With.Message.EqualTo(unread), "The user is not asked about a call which never runs.");
+
+        this.ReadByAI("Bericht.md");
+        var plan = WriteFileTool.Plan(request, this.Access());
+        this.CreateFile("Bericht.md", "Danach vom Nutzer geändert.");
+        await this.AssertRefusedAsync(request, plan.Requirement, FileWritingErrorCodes.NOT_READ);
+        var changed = this.ReadFile("Bericht.md");
+
+        this.ReadByAI("Bericht.md");
+        await this.WriteAsync(request, ToolApprovalRequirement.EVERY_CALL);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(unread, Is.EqualTo("The AI has not read the file 'Projekte/Bericht.md' as it is now, so AI Studio did not overwrite it. Otherwise, changes to the file could get lost."));
+            Assert.That(changed, Is.EqualTo("Danach vom Nutzer geändert."), "The user saved the file while the confirmation was open.");
+            Assert.That(this.ReadFile("Bericht.md"), Is.EqualTo(TEXT));
+        }
+    }
+
+    [Test]
+    public async Task TheAIReadsItsOwnFileAgainInALaterAnswer()
+    {
+        var written = await this.WriteAsync(Request("Projekte/Bericht.md", "Erster Entwurf."), ToolApprovalRequirement.ALWAYS);
+        this.Remember(written);
+        this.known.AddFinishedCall(written.KnownContents);
+
+        var rewritten = await this.WriteAsync(Request("Projekte/Bericht.md", TEXT, FileWriteMode.OVERWRITE), ToolApprovalRequirement.EVERY_CALL);
+        this.Remember(rewritten);
+        this.known = new KnownFileContents();
+
+        await this.AssertRefusedAsync(Request("Projekte/Bericht.md", "Ein dritter Text.", FileWriteMode.OVERWRITE), ToolApprovalRequirement.EVERY_CALL, FileWritingErrorCodes.NOT_READ);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(rewritten.Plan.Action, Is.EqualTo(FileWriteAction.OVERWRITE), "Within one answer, the AI knows what it wrote.");
+            Assert.That(this.ReadFile("Bericht.md"), Is.EqualTo(TEXT), "The content of the file does not go along with the next message, so the AI would write it from its imagination.");
+        }
+    }
+
+    [Test]
+    public void WhoeverReplacesAFileReadOnlyInPartLearnsSo()
+    {
+        const string WARNING = "The AI has read only a part of the file, so it does not know everything that gets lost.";
+        this.CreateFile("Lang.md", TEXT);
+        this.CreateFile("Kurz.md", TEXT);
+        this.ReadByAI("Lang.md", new KnownFilePart(FilePosition.START, new FilePosition(0, 2, 0)));
+        this.ReadByAI("Kurz.md");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(this.Describe(Request("Projekte/Lang.md", "Neu.", FileWriteMode.OVERWRITE)), Does.Contain($"{WARNING} Its previous content cannot be restored."), "A long file may never fit into the context window as a whole, so the user decides.");
+            Assert.That(this.Describe(Request("Projekte/Kurz.md", "Neu.", FileWriteMode.OVERWRITE)), Does.Not.Contain(WARNING));
+        }
+    }
+
+    [Test]
+    public async Task AnEmptyFileHoldsNothingToReadFirst()
+    {
+        this.CreateFile("Leer.md", string.Empty);
+
+        await this.WriteAsync(Request("Projekte/Leer.md", TEXT, FileWriteMode.OVERWRITE), ToolApprovalRequirement.EVERY_CALL);
+
+        Assert.That(this.ReadFile("Leer.md"), Is.EqualTo(TEXT));
+    }
+
     [Test]
     public async Task AFileWhichAppearsAfterTheConfirmationIsNotOverwritten()
     {
@@ -133,7 +230,7 @@ public sealed class WriteFileToolTests
         var confirmed = WriteFileTool.Plan(request, this.Access()).Requirement;
         this.CreateFile("Bericht.md", "Inzwischen vom Nutzer gespeichert.");
 
-        await this.AssertRefusedAsync(request, confirmed, FileWritingErrorCodes.NOT_CONFIRMED);
+        await this.AssertRefusedAsync(request, confirmed, FileWritingErrorCodes.NOT_READ);
 
         using (Assert.EnterMultipleScope())
         {
@@ -313,6 +410,7 @@ public sealed class WriteFileToolTests
         const UnixFileMode PRIVATE = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         this.CreateFile("Geheim.md", "alt");
         File.SetUnixFileMode(Path.Combine(this.projects, "Geheim.md"), PRIVATE);
+        this.ReadByAI("Geheim.md");
 
         await this.WriteAsync(Request("Projekte/skript.sh", "echo Hallo"), ToolApprovalRequirement.EVERY_CALL);
         await this.WriteAsync(Request("Projekte/Geheim.md", TEXT, FileWriteMode.OVERWRITE), ToolApprovalRequirement.EVERY_CALL);
@@ -413,6 +511,7 @@ public sealed class WriteFileToolTests
     public async Task AStoppedCallLeavesNothingBehind()
     {
         this.CreateFile("Alt.md", "alt");
+        this.ReadByAI("Alt.md");
         using var cancellation = new CancellationTokenSource();
         var access = this.Access();
 
@@ -441,6 +540,7 @@ public sealed class WriteFileToolTests
     public async Task AWriteProtectedFileIsNotReplaced()
     {
         this.CreateFile("Geschützt.md", "alt");
+        this.ReadByAI("Geschützt.md");
         var path = Path.Combine(this.projects, "Geschützt.md");
         File.SetAttributes(path, FileAttributes.ReadOnly);
         try
@@ -508,6 +608,7 @@ public sealed class WriteFileToolTests
     {
         this.CreateFile("Alt.md", "alt");
         this.CreateFile("Notizen.md", "Vom Nutzer\n");
+        this.ReadByAI("Alt.md");
 
         using (Assert.EnterMultipleScope())
         {
@@ -581,7 +682,7 @@ public sealed class WriteFileToolTests
         this.chat.Folders.Add(ChatFolders.Read(sources));
 
         var refusal = await this.AssertRefusedAsync(Request("Quellen ä 日本/Bericht.md", TEXT), ToolApprovalRequirement.ALWAYS, FileWritingErrorCodes.PATH_NOT_ALLOWED);
-        Assert.That(refusal, Does.Contain("may be read, but not written into").And.Contain("'Projekte'"), "The model learns where its files may go.");
+        Assert.That(refusal, Does.Contain("which the AI may read, but not write into").And.Contain("'Projekte'"), "The model learns where its files may go.");
         Assert.That(Directory.GetFileSystemEntries(sources), Is.Empty);
 
         var adjustment = FileWritingToolCalls.OfferOtherFolder("""{"path":"Projekte/Bericht.md","content":"a"}""", "Projekte/Bericht.md", FileWriteMode.REFUSE, this.Access())!;
@@ -647,21 +748,25 @@ public sealed class WriteFileToolTests
         }
     }
 
-    [TestCase(FileWriteMode.REFUSE, true)]
-    [TestCase(FileWriteMode.APPEND, false)]
-    [TestCase(FileWriteMode.OVERWRITE, false)]
-    public async Task AFolderWhichHoldsAFileOfThisNameJoinsTheChatOnlyWhenTheCallMayChangeTheFile(FileWriteMode mode, bool isRefused)
+    [TestCase(FileWriteMode.REFUSE, false, "The folder '{0}' already contains a file named 'Bericht.md', and the AI did not ask to overwrite it.")]
+    [TestCase(FileWriteMode.APPEND, false, null)]
+    [TestCase(FileWriteMode.OVERWRITE, false, "The folder '{0}' already contains a file named 'Bericht.md'. The AI has not read that file, so it cannot overwrite it.")]
+    [TestCase(FileWriteMode.OVERWRITE, true, null)]
+    public async Task AFolderWhichHoldsAFileOfThisNameJoinsTheChatOnlyWhenTheCallMayChangeTheFile(FileWriteMode mode, bool wasRead, string? expectedRefusal)
     {
         var archive = Directory.CreateDirectory(Path.Combine(this.testRoot, "Archiv ä 日本")).FullName;
         await File.WriteAllTextAsync(Path.Combine(archive, "Bericht.md"), "Vom Nutzer");
+        if (wasRead)
+            this.known.AddReadFile(Path.Combine(archive, "Bericht.md"));
+
         var adjustment = FileWritingToolCalls.OfferOtherFolder("""{"path":"Projekte/Bericht.md","content":"a"}""", "Projekte/Bericht.md", mode, this.Access())!;
 
         var result = await adjustment.ApplyAsync(archive);
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(result.RefusalMessage, isRefused ? Is.EqualTo($"The folder '{archive}' already contains a file named 'Bericht.md', and the AI did not ask to overwrite it.") : Is.Null);
-            Assert.That(this.chat.Folders.Select(folder => folder.Path), Is.EqualTo(isRefused ? new[] { this.projects } : [this.projects, archive]), "The AI must not reach a folder because of a change which never came about.");
+            Assert.That(result.RefusalMessage, Is.EqualTo(expectedRefusal is null ? null : string.Format(expectedRefusal, archive)));
+            Assert.That(this.chat.Folders.Select(folder => folder.Path), Is.EqualTo(expectedRefusal is null ? [this.projects, archive] : new[] { this.projects }), "The AI must not reach a folder because of a change which never came about.");
         }
     }
 
@@ -707,7 +812,14 @@ public sealed class WriteFileToolTests
     /// Where the tools may write: into the folders of the chat, and into the folder "AI Studio" in the documents of the test home.
     /// </summary>
     private FileWritingAccess Access(Dictionary<string, string>? settingsValues = null, LinuxPackageType packageType = LinuxPackageType.NOT_APPLICABLE, Func<string, bool>? isStandIn = null) =>
-        new(FileWritingSettings.Read(settingsValues ?? []), this.chat, this.home, Path.Combine(this.home, "Documents", "AI Studio"), packageType, isStandIn: isStandIn);
+        new(FileWritingSettings.Read(settingsValues ?? []), this.chat, this.home, Path.Combine(this.home, "Documents", "AI Studio"), packageType, isStandIn: isStandIn, knownContents: this.known);
+
+    /// <summary>
+    /// Lets the AI know a file as it is now, as if it had read it.
+    /// </summary>
+    private void ReadByAI(string name, KnownFilePart? part = null) => this.known.AddReadFile(Path.Combine(this.projects, name), part);
+
+    private FileContentKnowledge KnowledgeOf(string name) => KnownFileContents.KnowledgeOf(this.known.FindParts(FileState.Read(Path.Combine(this.projects, name))!));
 
     private Task<FileWriteOutcome> WriteAsync(WriteFileRequest request, ToolApprovalRequirement confirmed, LinuxPackageType packageType = LinuxPackageType.NOT_APPLICABLE, Func<string, bool>? isStandIn = null) => WriteFileTool.WriteAsync(request, this.Access(packageType: packageType, isStandIn: isStandIn), confirmed, NullLogger.Instance, CancellationToken.None);
 

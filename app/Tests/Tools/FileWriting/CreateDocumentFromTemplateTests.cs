@@ -51,6 +51,7 @@ public sealed class CreateDocumentFromTemplateTests : ToolRegistryTestBase
     private string writeFolder = string.Empty;
     private string minutesPath = string.Empty;
     private ChatThread chat = null!;
+    private KnownFileContents known = null!;
     private RustService rustService = null!;
 
     [SetUp]
@@ -59,6 +60,7 @@ public sealed class CreateDocumentFromTemplateTests : ToolRegistryTestBase
         this.testFolder = Directory.CreateDirectory(Path.Join(TestHost.DATA_DIRECTORY, $"create from template größe 日本 {Guid.NewGuid():N}")).FullName;
         this.writeFolder = Path.Join(this.testFolder, "Ablage");
         this.chat = new ChatThread();
+        this.known = new KnownFileContents();
         this.rustService = new RustService(PandocTestRuntime.WithoutPandoc(this.testFolder));
         this.SettingsManager.ConfigurationData.App.AddAIGeneratedContentDisclosure = false;
         this.SettingsManager.ConfigurationData.Tools.Settings[FilesToolSettingsFields.OWNER_ID] = new(StringComparer.Ordinal)
@@ -161,7 +163,7 @@ public sealed class CreateDocumentFromTemplateTests : ToolRegistryTestBase
         {
             Assert.That(outcome.Trace.Status, Is.EqualTo(ToolInvocationTraceStatus.SUCCESS), outcome.Content);
             Assert.That(RowsOf(document.MainDocumentPart!.Document!.Body!), Has.Length.EqualTo(4));
-            Assert.That(MessageOf(refused), Does.StartWith("The document template 'Tabelle' has no placeholder 'content', so the text in 'content' has no place in it.").And.Contain("The placeholders of its rows are: 'agendaItem.title', 'agendaItem.content', 'agendaItem.actions'."));
+            Assert.That(MessageOf(refused), Does.StartWith("The document template 'Tabelle' has no placeholder 'content', so the text in 'content' has no place in it.").And.Contain("The placeholders of its rows which repeat are: 'agendaItem.title', 'agendaItem.content', 'agendaItem.actions'."));
         }
     }
 
@@ -216,19 +218,19 @@ public sealed class CreateDocumentFromTemplateTests : ToolRegistryTestBase
         }
     }
 
-    [TestCase("""{"placeholders":[{"name":"meeting.dat","value":"x"}]}""", "has no placeholder 'meeting.dat' which a call can fill. Its placeholders are: 'meeting.date', 'meeting.start', 'meeting.end', 'meeting.participants', 'content', 'meeting.nextDate', 'minutes.number'.")]
+    [TestCase("""{"placeholders":[{"name":"meeting.dat","value":"x"}]}""", "has no placeholder 'meeting.dat' which the AI can fill. The placeholders of the document template are: 'meeting.date', 'meeting.start', 'meeting.end', 'meeting.participants', 'content', 'meeting.nextDate', 'minutes.number'.")]
     [TestCase("""{"placeholders":[{"name":"toc","value":"x"}]}""", "AI Studio fills the placeholder 'toc' itself")]
     [TestCase("""{"placeholders":[{"name":"content","value":"x"}]}""", "takes the text of the argument 'content'")]
     [TestCase("""{"placeholders":[{"name":"agendaItem.title","value":"x"}]}""", "its values belong into 'rows'")]
     [TestCase("""{"placeholders":[{"name":"minutes.number","value":"1"},{"name":"Minutes.Number","value":"2"}]}""", "gives the placeholder 'minutes.number' two values")]
-    [TestCase("""{"placeholders":[{"name":"meeting.date","value":"3. Dezember 2026"}]}""", "meeting.date a date which is not of the form YYYY-MM-DD")]
-    [TestCase("""{"placeholders":[{"name":"meeting.start","value":"halb drei"}]}""", "meeting.start a time which is not of the form HH:mm")]
+    [TestCase("""{"placeholders":[{"name":"meeting.date","value":"3. Dezember 2026"}]}""", $"The value for the placeholder 'meeting.date' of the document template '{MINUTES}' is no date of the form YYYY-MM-DD.")]
+    [TestCase("""{"placeholders":[{"name":"meeting.start","value":"halb drei"}]}""", $"The value for the placeholder 'meeting.start' of the document template '{MINUTES}' is no time of the form HH:mm.")]
     [TestCase("""{"rows":[{"values":[{"name":"meeting.date","value":"2026-12-03"}]}]}""", "its value belongs into 'placeholders'")]
-    [TestCase("""{"rows":[{"values":[{"name":"agendaItem.owner","value":"x"}]}]}""", "The placeholders of its rows are: 'agendaItem.title', 'agendaItem.content', 'agendaItem.actions'.")]
-    [TestCase("""{"rows":[{"values":[{"name":"agendaItem.title","value":"x"}]},{"values":[{"name":"agendaItem.title","value":" "}]}]}""", "Row 2 of 'rows' holds no value at all")]
+    [TestCase("""{"rows":[{"values":[{"name":"agendaItem.owner","value":"x"}]}]}""", "The placeholders of its rows which repeat are: 'agendaItem.title', 'agendaItem.content', 'agendaItem.actions'.")]
+    [TestCase("""{"rows":[{"values":[{"name":"agendaItem.title","value":"x"}]},{"values":[{"name":"agendaItem.title","value":" "}]}]}""", "Row 2 of 'rows' contains no value at all")]
     [TestCase("""{"rows":[{"values":[{"name":"agendaItem.title","value":"x"},{"name":"agendaItem.title","value":"y"}]}]}""", "two values in row 1 of 'rows'")]
     [TestCase("""{"content":"```\nx","rows":[{"values":[{"name":"agendaItem.content","value":"x"}]}]}""", "The Markdown for the placeholder 'content' of the document template")]
-    [TestCase("""{"content":" "}""", "The call holds nothing for the document template")]
+    [TestCase("""{"content":" "}""", "The call contains nothing for the document template")]
     public async Task WhatTheTemplateDoesNotTakeIsRefusedWithWhatIsWrong(string changes, string expectedMessage)
     {
         var arguments = Arguments(MINUTES, "Ein Text.");
@@ -399,12 +401,14 @@ public sealed class CreateDocumentFromTemplateTests : ToolRegistryTestBase
 
     private CreateDocumentTool CreateTool() => new(this.SettingsManager, this.CreateToolSettingsService(), new DefaultWriteFolder(null, LinuxPackageType.NOT_APPLICABLE), new AIGeneratedContentDisclosureService(this.SettingsManager), null!, null!, this.rustService, NullLogger<CreateDocumentTool>.Instance);
 
-    private Task<ToolCallOutcome> CallAsync(JsonObject arguments, string? ifExists = null)
+    private async Task<ToolCallOutcome> CallAsync(JsonObject arguments, string? ifExists = null)
     {
         if (ifExists is not null)
             arguments["if_exists"] = ifExists;
 
         var tool = this.CreateTool();
-        return this.CreateToolExecutor().ExecuteAsync("call-1", ToolSelectionRules.CREATE_DOCUMENT_TOOL_ID, arguments.ToJsonString(), [(tool.GetDefinition(), tool)], new NoProvider(), this.chat, order: 1, confirmedRequirement: ToolApprovalRequirement.EVERY_CALL);
+        var outcome = await this.CreateToolExecutor().ExecuteAsync("call-1", ToolSelectionRules.CREATE_DOCUMENT_TOOL_ID, arguments.ToJsonString(), [(tool.GetDefinition(), tool)], new NoProvider(), this.chat, order: 1, confirmedRequirement: ToolApprovalRequirement.EVERY_CALL, knownFileContents: this.known);
+        this.known.AddFinishedCall(outcome.KnownFileContents);
+        return outcome;
     }
 }

@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 
 using AIStudio.Tools.FileReading;
 using AIStudio.Tools.FileSearch;
+using AIStudio.Tools.FileWriting;
 using AIStudio.Tools.Security;
 using AIStudio.Tools.Services;
 
@@ -86,6 +87,9 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
         if (room.Tokens is { } roomTokens)
             maxCharacters = (int)Math.Min(maxCharacters, (long)roomTokens * MOST_CHARACTERS_PER_TOKEN);
 
+        // Before it is read, so that a change while it is read counts as one the model has not seen:
+        var state = readable.IsTranscript ? null : FileState.Read(file.FullPath);
+
         string shownPath;
         FilePart part;
         var partRequest = request;
@@ -112,8 +116,8 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
 
         var facts = readable.FactsOf(readFacts);
         var kept = room.Tokens is { } tokensLeft
-            ? await this.FitIntoRoomAsync(context, facts, part.Segments, partRequest, tokensLeft, token)
-            : new KeptFilePart(part.Segments, null, false);
+            ? await this.FitIntoRoomAsync(context, facts, part.Segments, part.Formulas, partRequest, tokensLeft, token)
+            : new KeptFilePart(part.Segments, null, false, part.Formulas);
 
         var content = FilePartText.Write(facts, kept.Segments, partRequest);
         var sections = FilePartText.SectionsOf(facts, kept.Segments, partRequest);
@@ -123,12 +127,41 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
 
         return new ToolExecutionResult
         {
-            JsonContent = DescribeResult(shownPath, facts, ranges, content, next, DescribeIssues(part, facts, firstLineDidNotFit || kept.LeftOutFirstLine)),
+            JsonContent = DescribeResult(shownPath, facts, ranges, content, next, DescribeIssues(part, facts, firstLineDidNotFit || kept.LeftOutFirstLine, kept.Formulas), kept.Formulas),
             Sources = [FilePassages.SourceOf(shownPath, file.FullPath, facts, ranges.Count > 0 ? ranges[0].From : null)],
-            Passages = [..sections.Select(section => FilePassages.PassageOf(shownPath, file.FullPath, facts, section.Range, section.Text))],
+            Passages = [..sections.Select(section => FilePassages.PassageOf(shownPath, file.FullPath, facts, section.Range, section.Text + FileFormulasDescription.WriteForUser(kept.Formulas, section.Range?.Sheet)))],
             RequiredProviderConfidence = FilesToolReading.RequiredConfidenceOf(readable.DataSources, context),
-            RequiredOutboundDataRestriction = FilesToolReading.RequiredOutboundDataOf(readable.DataSources, context)
+            RequiredOutboundDataRestriction = FilesToolReading.RequiredOutboundDataOf(readable.DataSources, context),
+            KnownFileContents = state is not null && FindPosition(facts, partRequest) is { } from ? [new(state, [PartOf(facts, from, next)])] : [],
         };
+    }
+
+    /// <summary>
+    /// The part of the file which the model knows once it read the result.
+    /// </summary>
+    /// <param name="facts">The facts about the file.</param>
+    /// <param name="from">Where the part begins.</param>
+    /// <param name="next">The part which follows, or null when the file ends with this one.</param>
+    private static KnownFilePart PartOf(FileFacts facts, FilePosition from, FilePartRequest? next) => new(from, next is null ? null : FindPosition(facts, next) ?? from);
+
+    /// <summary>
+    /// The place in the file where a part begins, or null when the file has no such sheet.
+    /// </summary>
+    /// <param name="facts">The facts about the file.</param>
+    /// <param name="request">The part.</param>
+    private static FilePosition? FindPosition(FileFacts facts, FilePartRequest request)
+    {
+        var sheetIndex = request.Sheet is { } sheet ? FindSheet(facts, sheet) : 0;
+        return sheetIndex < 0 ? null : new(sheetIndex, request.From ?? 1, request.SkipCharacters);
+    }
+
+    /// <summary>
+    /// The place of a sheet in its workbook, counted from 0, or -1 when there is none of this name.
+    /// </summary>
+    private static int FindSheet(FileFacts facts, string sheet)
+    {
+        var normalizedSheet = sheet.Normalize(NormalizationForm.FormC);
+        return facts.SheetNames.ToList().FindIndex(name => string.Equals(name.Normalize(NormalizationForm.FormC), normalizedSheet, StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -138,15 +171,16 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
     /// <remarks>
     /// Each attempt cuts the part to the characters which the count of the last one lets fit, a little less, since tables
     /// and code take more tokens per character than the prose they are cut from. A part whose kept content would tell the
-    /// model nothing is not returned at all.
+    /// model nothing is not returned at all. The formulas of a workbook take room as its rows do, so both are counted
+    /// together.
     /// </remarks>
     /// <exception cref="ToolExecutionBlockedException">Not enough of the part fits.</exception>
-    private async Task<KeptFilePart> FitIntoRoomAsync(ToolExecutionContext context, FileFacts facts, IReadOnlyList<FilePartSegment> segments, FilePartRequest request, int roomTokens, CancellationToken token)
+    private async Task<KeptFilePart> FitIntoRoomAsync(ToolExecutionContext context, FileFacts facts, IReadOnlyList<FilePartSegment> segments, FileFormulas? formulas, FilePartRequest request, int roomTokens, CancellationToken token)
     {
-        var kept = new KeptFilePart(segments, null, false);
+        var kept = new KeptFilePart(segments, null, false, formulas);
         for (var attempt = 0; attempt < MAX_FITTING_ATTEMPTS; attempt++)
         {
-            var content = FilePartText.Write(facts, kept.Segments, request);
+            var content = FilePartText.Write(facts, kept.Segments, request) + FileFormulasDescription.Write(kept.Formulas);
             var tokens = await contextWindowRoom.CountAsync(context, content, token);
             if (tokens <= roomTokens)
                 return kept;
@@ -160,7 +194,7 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
             if (target < LEAST_CHARACTERS_OF_A_PART)
                 throw new ToolExecutionBlockedException(FilesToolReading.NoRoomMessage());
 
-            kept = FilePartText.KeepWithin(facts, segments, request, target);
+            kept = FilePartText.KeepWithin(facts, segments, request, target, formulas);
             if (!FilePartText.HoldsBody(kept.Segments, request))
                 throw new ToolExecutionBlockedException(FilesToolReading.NoRoomMessage());
         }
@@ -200,15 +234,14 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
         if (request.Sheet is not { } sheet)
             return null;
 
-        var normalizedSheet = sheet.Normalize(NormalizationForm.FormC);
-        var index = facts.SheetNames.ToList().FindIndex(name => string.Equals(name.Normalize(NormalizationForm.FormC), normalizedSheet, StringComparison.Ordinal));
+        var index = FindSheet(facts, sheet);
         return index >= 0 && index + 1 < facts.SheetNames.Count ? new FilePartRequest(Sheet: facts.SheetNames[index + 1]) : null;
     }
 
     /// <summary>
     /// What the model learns about a part besides its content.
     /// </summary>
-    private static IReadOnlyList<string> DescribeIssues(FilePart part, FileFacts facts, bool leftOutFirstLine)
+    private static IReadOnlyList<string> DescribeIssues(FilePart part, FileFacts facts, bool leftOutFirstLine, FileFormulas? formulas)
     {
         List<string> issues = [];
         if (leftOutFirstLine)
@@ -220,6 +253,7 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
         if (part.DetectedFormat is { Length: > 0 })
             issues.Add($"The content of the file does not match its extension. It was read as {facts.Format}.");
 
+        issues.AddRange(FileFormulasDescription.DescribeIssues(formulas));
         return issues;
     }
 
@@ -232,7 +266,8 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
     /// <param name="content">The content, see FilePartText.Write.</param>
     /// <param name="next">The part which follows, or null when the file ends with this one.</param>
     /// <param name="issues">What the model learns about the part besides its content.</param>
-    internal static JsonObject DescribeResult(string shownPath, FileFacts facts, IReadOnlyList<FilePartRange> ranges, string content, FilePartRequest? next, IReadOnlyList<string> issues)
+    /// <param name="formulas">The formulas behind the rows of a workbook, or null when there are none.</param>
+    internal static JsonObject DescribeResult(string shownPath, FileFacts facts, IReadOnlyList<FilePartRange> ranges, string content, FilePartRequest? next, IReadOnlyList<string> issues, FileFormulas? formulas = null)
     {
         var description = new JsonObject
         {
@@ -269,6 +304,9 @@ internal sealed class FilePartReading(RustService rustService, ContextWindowRoom
         }
 
         description["content"] = content;
+        if (FileFormulasDescription.Describe(formulas) is { } formulasDescription)
+            description[FileFormulasDescription.FIELD] = formulasDescription;
+
         description["has_more"] = next is not null;
         if (next is not null)
         {

@@ -49,6 +49,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
     private string testRoot = string.Empty;
     private string writeFolder = string.Empty;
     private ChatThread chat = null!;
+    private KnownFileContents known = null!;
     private FakeRuntime runtime = null!;
     private RustService filteringService = null!;
 
@@ -58,6 +59,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
         this.testRoot = Directory.CreateTempSubdirectory("ai-studio-create-table-").FullName;
         this.writeFolder = Directory.CreateDirectory(Path.Combine(this.testRoot, "Ablage")).FullName;
         this.chat = new ChatThread();
+        this.known = new KnownFileContents();
         this.runtime = new FakeRuntime(SUSPICIOUS_COLUMN);
         this.filteringService = new RustService(this.runtime);
         this.SettingsManager.ConfigurationData.Tools.Settings[FilesToolSettingsFields.OWNER_ID] = new(StringComparer.Ordinal)
@@ -118,7 +120,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
         const string ROWS = """[["01.11.",5.80],["02.11.",-0.1234567890123456789]]""";
         var archive = Directory.CreateDirectory(Path.Combine(this.testRoot, "Archiv ä 日本")).FullName;
         var tool = this.CreateTool();
-        var adjustment = await tool.GetCallAdjustmentAsync(DescribedToolCall.Arguments(Arguments("Neu.csv", ROWS).ToJsonString()), DescribedToolCall.Context(chatThread: this.chat));
+        var adjustment = await tool.GetCallAdjustmentAsync(DescribedToolCall.Arguments(Arguments("Neu.csv", ROWS).ToJsonString()), DescribedToolCall.Context(chatThread: this.chat, knownFileContents: this.known));
 
         var adjusted = await adjustment!.ApplyAsync(archive);
         var outcome = await this.CreateToolExecutor(this.filteringService).ExecuteAsync("call-1", ToolSelectionRules.CREATE_TABLE_TOOL_ID, adjusted.ArgumentsJson!, [(tool.GetDefinition(), tool)], new NoProvider(), this.chat, order: 1, confirmedRequirement: ToolApprovalRequirement.ALWAYS);
@@ -180,7 +182,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
         using (Assert.EnterMultipleScope())
         {
             Assert.That((string?)error["code"], Is.EqualTo(FileWritingErrorCodes.TABLE_MISMATCH));
-            Assert.That((string?)error["message"], Does.Contain($"The columns of the file are 'Preis €', 'Artikel', '{FakeRuntime.REDACTION_MARKER}'.").And.Contain("The columns of the new rows are 'Artikel', 'Preis €'."));
+            Assert.That((string?)error["message"], Does.Contain($"The columns of the file are: 'Preis €', 'Artikel', '{FakeRuntime.REDACTION_MARKER}'.").And.Contain("The columns of the new rows are: 'Artikel', 'Preis €'."));
             Assert.That(outcome.Content, Does.Not.Contain(SUSPICIOUS_COLUMN).And.Not.Contain(this.testRoot));
             Assert.That(this.runtime.FilteredKinds, Is.EqualTo(new[] { "names" }));
             Assert.That(await File.ReadAllTextAsync(this.PathOf("Alt.csv")), Is.EqualTo(existing));
@@ -197,7 +199,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
         var message = (string?)JsonNode.Parse(outcome.Content)!["error"]!["message"];
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(message, Does.Contain("'Spalte 50 ").And.Not.Contain("Spalte 51").And.Contain(", and 10 more."));
+            Assert.That(message, Does.Contain("'Spalte 50 ").And.Not.Contain("Spalte 51").And.Contain("The file has 60 columns. The first ones are: "));
             Assert.That(message, Has.Length.LessThan(50 * 220 + 500));
         }
     }
@@ -213,7 +215,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(outcome.Content, Does.Contain(FileWritingErrorCodes.TABLE_MISMATCH).And.Contain("since it lies in a data source of the user").And.Not.Contain("Geheimer"));
+            Assert.That(outcome.Content, Does.Contain(FileWritingErrorCodes.TABLE_MISMATCH).And.Contain("since the file belongs to a data source").And.Not.Contain("Geheimer"));
             Assert.That(beforehand, Is.EqualTo((string?)JsonNode.Parse(outcome.Content)!["error"]!["message"]), "The AI learns nothing, so there is nothing to ask about.");
         }
     }
@@ -235,7 +237,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(beforehand, Does.Contain($"The columns of the file are 'Name', '{FakeRuntime.REDACTION_MARKER}'."), "The AI wrote these names itself in this chat, but they pass the filter all the same.");
+            Assert.That(beforehand, Does.Contain($"The columns of the file are: 'Name', '{FakeRuntime.REDACTION_MARKER}'."), "The AI wrote these names itself in this chat, but they pass the filter all the same.");
             Assert.That(changed, Does.Contain("The AI wants to learn the names of these columns"), "Since the user changed the file, the AI may not know the columns any more.");
         }
     }
@@ -282,6 +284,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
     public async Task AnExistingTableStaysAsItIsUnlessTheCallSaysOtherwise()
     {
         this.CreateFile("Alt.csv", "alt");
+        this.known.AddReadFile(this.PathOf("Alt.csv"));
 
         var refused = await this.CallAsync("Alt.csv", """[["a","1"]]""");
         var unchanged = await File.ReadAllTextAsync(this.PathOf("Alt.csv"));
@@ -362,6 +365,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
     public async Task AnExistingExcelFileIsReplacedOnlyOnRequest()
     {
         this.CreateFile("Alt.xlsx", "alt");
+        this.known.AddReadFile(this.PathOf("Alt.xlsx"));
 
         var refused = await this.CallAsync("Alt.xlsx", """[["a","1"]]""");
         var unconfirmed = await this.CallAsync("Alt.xlsx", """[["a","1"]]""", "overwrite", confirmed: ToolApprovalRequirement.ALWAYS);
@@ -375,6 +379,34 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
             Assert.That(unchanged, Is.EqualTo("alt"));
             Assert.That((string?)JsonNode.Parse(overwritten.Content)!["action"], Is.EqualTo("overwritten"));
             Assert.That(() => SpreadsheetDocument.Open(this.PathOf("Alt.xlsx"), isEditable: false).Dispose(), Throws.Nothing);
+        }
+    }
+
+    /// <remarks>
+    /// The user changes a value and a formula in Excel, and asks for another column.
+    /// </remarks>
+    [TestCase("Alt.xlsx")]
+    [TestCase("Alt.csv")]
+    public async Task ATableTheAIHasNotReadAsItIsNowStaysAsItIs(string name)
+    {
+        await this.CallAsync(name, """[["a","1"]]""");
+        this.known = new KnownFileContents();
+        var before = await File.ReadAllBytesAsync(this.PathOf(name));
+
+        var beforehand = await this.RefusalInBothAsync<ToolExecutionBlockedException>(Arguments(name, """[["a","2"]]""", "overwrite"));
+        var refused = await this.CallAsync(name, """[["a","2"]]""", "overwrite");
+        var unchanged = await File.ReadAllBytesAsync(this.PathOf(name));
+        this.known.AddReadFile(this.PathOf(name));
+        var overwritten = await this.CallAsync(name, """[["a","2"]]""", "overwrite");
+        var overwrittenAgain = await this.CallAsync(name, """[["a","3"]]""", "overwrite");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(beforehand, Does.StartWith($"The AI has not read the file 'Ablage/{name}' as it is now"));
+            Assert.That((string?)JsonNode.Parse(refused.Content)!["error"]!["code"], Is.EqualTo(FileWritingErrorCodes.NOT_READ));
+            Assert.That(unchanged, Is.EqualTo(before));
+            Assert.That((string?)JsonNode.Parse(overwritten.Content)!["action"], Is.EqualTo("overwritten"));
+            Assert.That((string?)JsonNode.Parse(overwrittenAgain.Content)!["action"], Is.EqualTo("overwritten"), "Within one answer, the AI knows what it wrote.");
         }
     }
 
@@ -407,6 +439,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
     public async Task TheConfirmationOfAnExcelFileNamesItsRowsAndColumns()
     {
         this.CreateFile("Alt.xlsx", "alt");
+        this.known.AddReadFile(this.PathOf("Alt.xlsx"));
 
         var created = await this.DescribeAsync("Neu.xlsx", """[["a","1"],["b","2"]]""");
         var overwritten = await this.DescribeAsync("Alt.xlsx", """[["a","1"]]""", "overwrite");
@@ -417,6 +450,60 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
             Assert.That(created, Does.Contain($"The AI wants to create the file '[{this.PathOf("Neu.xlsx")}]'.").And.Contain("The number of rows below the header is [2], and the number of columns is [2]."));
             Assert.That(overwritten, Does.Contain("Its previous content cannot be restored.").And.Contain("The number of rows below the header is [1]"));
             Assert.That(existing, Does.Contain("Alt (2).xlsx"), "The model learns a free name without anybody being asked.");
+        }
+    }
+
+    /// <remarks>
+    /// The user asks for another column, and the tool writes the whole file anew.
+    /// </remarks>
+    [Test]
+    public async Task WhoeverReplacesAnExcelFileLearnsWhatGetsLost()
+    {
+        const string WARNING = "Afterwards, the file will hold only the new table. Everything else in the file gets lost, such as other sheets, charts, and formatting.";
+        this.CreateFile("Alt.xlsx", "alt");
+        this.CreateFile("Alt.csv", "alt");
+        this.known.AddReadFile(this.PathOf("Alt.xlsx"));
+        this.known.AddReadFile(this.PathOf("Alt.csv"));
+
+        var unreadable = await this.DescribeAsync("Alt.xlsx", """[["a","1"]]""", "overwrite");
+        this.runtime.FormulaCounts = [3, 1_200, 0];
+        var counted = await this.DescribeAsync("Alt.xlsx", """[["a","1"]]""", "overwrite");
+        this.runtime.FormulaCounts = [3, null];
+        var partlyCounted = await this.DescribeAsync("Alt.xlsx", """[["a","1"]]""", "overwrite");
+        var created = await this.DescribeAsync("Neu.xlsx", """[["a","1"]]""");
+        var textFile = await this.DescribeAsync("Alt.csv", """[["a","1"]]""", "overwrite");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(unreadable, Does.Contain(WARNING).And.Not.Contain("The number of sheets"));
+            Assert.That(counted, Does.Contain($"{WARNING} The number of sheets in the file is [3] now, and the number of its formulas is [{ToolCallValue.Of(1_203).Items[0]}]."));
+            Assert.That(partlyCounted, Does.Contain($"{WARNING} The number of sheets in the file is [2] now.").And.Not.Contain("the number of its formulas"), "A number which leaves out a sheet would reassure the user for no reason.");
+            Assert.That(created, Does.Not.Contain("gets lost"));
+            Assert.That(textFile, Does.Not.Contain("gets lost"), "A text file holds nothing but its table.");
+        }
+    }
+
+    [Test]
+    public async Task TheAIReplacesItsOwnExcelFileWithoutThisWarningUntilSomebodyChangesTheFile()
+    {
+        this.runtime.FormulaCounts = [1];
+        var written = await this.CallAsync("Neu.xlsx", """[["a","1"]]""");
+        this.chat.Blocks.Add(new ContentBlock
+        {
+            ContentType = ContentType.TEXT,
+            Role = ChatRole.AI,
+            Content = new ContentText { ToolInvocations = [written.Trace] },
+        });
+
+        var own = await this.DescribeAsync("Neu.xlsx", """[["b","2"]]""", "overwrite");
+        File.SetLastWriteTimeUtc(this.PathOf("Neu.xlsx"), new DateTime(2026, 12, 24, 12, 0, 0, DateTimeKind.Utc));
+        this.known.AddReadFile(this.PathOf("Neu.xlsx"));
+        var changed = await this.DescribeAsync("Neu.xlsx", """[["b","2"]]""", "overwrite");
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(own, Does.Contain("The AI wants to overwrite the file").And.Not.Contain("gets lost"), "The AI wrote all of the file.");
+            Assert.That(changed, Does.Contain("Everything else in the file gets lost").And.Contain("the number of its formulas is [1]"));
         }
     }
 
@@ -697,6 +784,7 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
     {
         this.CreateFile("Alt.csv", "Artikel;Preis €\n");
         this.CreateFile("Anders.csv", "Preis €;Artikel\n");
+        this.known.AddReadFile(this.PathOf("Alt.csv"));
 
         var created = await this.DescribeAsync("Neu.csv", """[["a","1"],["b","2"]]""", "append");
         var appended = await this.DescribeAsync("Alt.csv", """[["a","1"],["b","2"]]""", "append");
@@ -718,12 +806,13 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
     public async Task TheConfirmationAsksAsFirmlyAsTheCallDemands()
     {
         this.CreateFile("Alt.csv", "Artikel;Preis €\n");
+        this.known.AddReadFile(this.PathOf("Alt.csv"));
         var tool = this.CreateTool();
         var executor = this.CreateToolExecutor(this.filteringService);
 
         var requirements = new List<ToolApprovalRequirement>();
         foreach (var arguments in new[] { Arguments("Neu.csv", "[]"), Arguments("Alt.csv", """[["a","1"]]""", "append"), Arguments("Alt.csv", "[]", "overwrite") })
-            requirements.Add(await executor.GetCallApprovalRequirementAsync(tool.GetDefinition(), tool, arguments.ToJsonString(), this.chat, new NoProvider(), CancellationToken.None));
+            requirements.Add(await executor.GetCallApprovalRequirementAsync(tool.GetDefinition(), tool, arguments.ToJsonString(), this.chat, new NoProvider(), this.known, CancellationToken.None));
 
         Assert.That(requirements, Is.EqualTo(new[] { ToolApprovalRequirement.ALWAYS, ToolApprovalRequirement.EVERY_CALL, ToolApprovalRequirement.EVERY_CALL }));
     }
@@ -751,23 +840,25 @@ public sealed class CreateTableToolTests : ToolRegistryTestBase
 
     private CreateTableTool CreateTool() => new(this.SettingsManager, this.CreateToolSettingsService(), new DefaultWriteFolder(null, LinuxPackageType.NOT_APPLICABLE), this.filteringService, new AIGeneratedContentDisclosureService(this.SettingsManager), new PromptInjectionGuardService(this.filteringService, this.SettingsManager, NullLogger<PromptInjectionGuardService>.Instance, NullLoggerFactory.Instance), NullLogger<CreateTableTool>.Instance);
 
-    private Task<ToolCallOutcome> CallAsync(string name, string rows, string? ifExists = null, string columns = """[{"name":"Artikel","type":"text"},{"name":"Preis €","type":"number"}]""", ToolApprovalRequirement confirmed = ToolApprovalRequirement.EVERY_CALL, string? sheet = null, string? inputs = null)
+    private async Task<ToolCallOutcome> CallAsync(string name, string rows, string? ifExists = null, string columns = """[{"name":"Artikel","type":"text"},{"name":"Preis €","type":"number"}]""", ToolApprovalRequirement confirmed = ToolApprovalRequirement.EVERY_CALL, string? sheet = null, string? inputs = null)
     {
         var tool = this.CreateTool();
-        return this.CreateToolExecutor(this.filteringService).ExecuteAsync("call-1", ToolSelectionRules.CREATE_TABLE_TOOL_ID, Arguments(name, rows, ifExists, columns, sheet, inputs).ToJsonString(), [(tool.GetDefinition(), tool)], new NoProvider(), this.chat, order: 1, confirmedRequirement: confirmed);
+        var outcome = await this.CreateToolExecutor(this.filteringService).ExecuteAsync("call-1", ToolSelectionRules.CREATE_TABLE_TOOL_ID, Arguments(name, rows, ifExists, columns, sheet, inputs).ToJsonString(), [(tool.GetDefinition(), tool)], new NoProvider(), this.chat, order: 1, confirmedRequirement: confirmed, knownFileContents: this.known);
+        this.known.AddFinishedCall(outcome.KnownFileContents);
+        return outcome;
     }
 
-    private async Task<string> DescribeAsync(string name, string rows, string? ifExists = null, string columns = """[{"name":"Artikel","type":"text"},{"name":"Preis €","type":"number"}]""", string? inputs = null) => DescribedToolCall.Show(await this.CreateTool().DescribeCallAsync(DescribedToolCall.Arguments(Arguments(name, rows, ifExists, columns, inputs: inputs).ToJsonString()), DescribedToolCall.Context(chatThread: this.chat)));
+    private async Task<string> DescribeAsync(string name, string rows, string? ifExists = null, string columns = """[{"name":"Artikel","type":"text"},{"name":"Preis €","type":"number"}]""", string? inputs = null) => DescribedToolCall.Show(await this.CreateTool().DescribeCallAsync(DescribedToolCall.Arguments(Arguments(name, rows, ifExists, columns, inputs: inputs).ToJsonString()), DescribedToolCall.Context(chatThread: this.chat, knownFileContents: this.known)));
 
     /// <summary>
     /// Why the tool refuses a call before anybody is asked to confirm it.
     /// </summary>
-    private Task<string> RefusalOfAsync(string name, string rows, string? ifExists = null) => DescribedToolCall.RefusalOf<ToolExecutionBlockedException>(this.CreateTool(), Arguments(name, rows, ifExists).ToJsonString(), DescribedToolCall.Context(chatThread: this.chat));
+    private Task<string> RefusalOfAsync(string name, string rows, string? ifExists = null) => DescribedToolCall.RefusalOf<ToolExecutionBlockedException>(this.CreateTool(), Arguments(name, rows, ifExists).ToJsonString(), DescribedToolCall.Context(chatThread: this.chat, knownFileContents: this.known));
 
     /// <summary>
     /// Why the tool refuses a call, in the same words before anybody is asked and in its run.
     /// </summary>
-    private Task<string> RefusalInBothAsync<TException>(JsonObject arguments) where TException : Exception => DescribedToolCall.RefusalBeforehandAndInTheRun<TException>(this.CreateTool(), arguments.ToJsonString(), DescribedToolCall.Context(chatThread: this.chat));
+    private Task<string> RefusalInBothAsync<TException>(JsonObject arguments) where TException : Exception => DescribedToolCall.RefusalBeforehandAndInTheRun<TException>(this.CreateTool(), arguments.ToJsonString(), DescribedToolCall.Context(chatThread: this.chat, knownFileContents: this.known));
 
     /// <summary>
     /// What the runtime answers for a table whose formulas it computed.
